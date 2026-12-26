@@ -11,7 +11,7 @@
 // @architecture    x86-64
 // @include         explorer.exe
 // @include         rundll32.exe
-// @compilerOptions -lole32 -loleaut32 -lshlwapi -lshell32 -luuid -lbcrypt
+// @compilerOptions -lole32 -loleaut32 -lshlwapi -lshell32 -luuid -lbcrypt -ldwmapi
 // ==/WindhawkMod==
 
 /*
@@ -166,6 +166,7 @@ Ctrl+N 和将页签拖出为独立窗口，可能不携带本 mod 能识别的�
 #include <shlwapi.h>
 #include <windhawk_utils.h>
 #include <windows.h>
+#include <dwmapi.h>
 #include <wrl/client.h>
 #include <cwchar>
 #include <iterator>
@@ -1461,6 +1462,7 @@ class WindowPresentationStore final {
     [[nodiscard]] std::optional<ULONG_PTR> Stage(
         HWND window,
         std::vector<int>* deferredShows = nullptr,
+        DWORD originalTaskbarBits = 0,
         HANDLE constructionToken = nullptr,
         DeferredFrameActivation* activation = nullptr) {
         if (!::IsWindow(window) ||
@@ -1490,6 +1492,9 @@ class WindowPresentationStore final {
             ::SetLastError(LastErrorOr(ERROR_INVALID_WINDOW_HANDLE));
             return std::nullopt;
         }
+        // Restore only the two flags changed at creation, preserving Explorer changes.
+        entry->exStyle = (entry->exStyle & ~(WS_EX_APPWINDOW | WS_EX_TOOLWINDOW)) |
+                         originalTaskbarBits;
         if ((entry->exStyle & WS_EX_LAYERED) &&
             !::GetLayeredWindowAttributes(window, &entry->colorKey,
                                           &entry->alpha,
@@ -1575,7 +1580,14 @@ class WindowPresentationStore final {
         if (!HasToken(*entry))
             return fail(ERROR_INVALID_WINDOW_HANDLE);
         touched = true;
-        if (!WriteExStyle(window, entry->exStyle | WS_EX_LAYERED))
+        // Only undo our own cloak. Leave shell/virtual desktop cloaks alone.
+        DWORD cloak = 0;
+        const BOOL enable = TRUE;
+        if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloak, sizeof cloak)) && !cloak)
+            entry->localCloak = SUCCEEDED(DwmSetWindowAttribute(
+                window, DWMWA_CLOAK, &enable, sizeof enable));
+        if (!WriteExStyle(window, (entry->exStyle & ~WS_EX_APPWINDOW) |
+                                WS_EX_TOOLWINDOW | WS_EX_LAYERED))
             return fail(LastErrorOr(ERROR_ACCESS_DENIED));
         if (!HasToken(*entry) ||
             !::SetLayeredWindowAttributes(window, 0, 0, LWA_ALPHA))
@@ -1740,6 +1752,7 @@ class WindowPresentationStore final {
         COLORREF colorKey{};
         BYTE alpha{255};
         DWORD layeredFlags{};
+        bool localCloak = false;
         DeferredFrameActivation activation;
         State state{State::Staging};
         std::vector<int> deferredShows;
@@ -1856,6 +1869,12 @@ class WindowPresentationStore final {
             Finish(entry);
             ::SetLastError(ERROR_INVALID_WINDOW_HANDLE);
             return false;
+        }
+        if (entry->localCloak) {
+            const BOOL disable = FALSE;
+            if (SUCCEEDED(DwmSetWindowAttribute(entry->window, DWMWA_CLOAK,
+                                               &disable, sizeof disable)))
+                entry->localCloak = false;
         }
         if (!WriteExStyle(entry->window, entry->exStyle)) {
             SetState(entry, State::Staged);
@@ -2862,6 +2881,16 @@ static HWND WINAPI RouteWindowCreation(DWORD extendedStyle,
                                !g_stop.load() && !explicitFrame &&
                                (GetAsyncKeyState(VK_SHIFT) & 0x8000) == 0;
     HWND destinationHint = permitRouting ? FastPrimary(nullptr) : nullptr;
+    // Local: prevent the implicit first show before Stage can hide the frame.
+    const bool implicitShow = destinationHint && (style & WS_VISIBLE);
+    if (implicitShow)
+        style &= ~WS_VISIBLE;
+    // Keep temporary frames off the taskbar from the moment they are created.
+    constexpr DWORD taskbarMask = WS_EX_APPWINDOW | WS_EX_TOOLWINDOW;
+    const DWORD originalTaskbarBits = extendedStyle & taskbarMask;
+    if (destinationHint)
+        extendedStyle = (extendedStyle & ~WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW;
+    bool staged = false;
     etr::ConstructionVisibilityScope constructing(destinationHint != nullptr);
     HWND result =
         g_nextWindowBuild(extendedStyle, classIdentifier, caption, style, left,
@@ -2878,7 +2907,7 @@ static HWND WINAPI RouteWindowCreation(DWORD extendedStyle,
             auto lease =
                 !g_stop.load() && (!deferred || deferred->Owns())
                     ? g_presentations.Stage(
-                          result, deferred ? &deferred->commands : &noShows,
+                          result, deferred ? &deferred->commands : &noShows, originalTaskbarBits,
                           deferred ? deferred->Token() : nullptr,
                           constructing.ActivationFor(result))
                     : std::nullopt;
@@ -2888,6 +2917,7 @@ static HWND WINAPI RouteWindowCreation(DWORD extendedStyle,
                 // Disable scope capture before any native replay, including
                 // synchronous ShowWindow calls from a native window callback.
                 constructing.ReplayRemaining(g_nextVisibilityChange, result);
+                staged = true;
                 auto* request = new (std::nothrow)
                     MergeRequest{result, destinationHint, 0, *lease};
                 if (request)
@@ -2897,9 +2927,21 @@ static HWND WINAPI RouteWindowCreation(DWORD extendedStyle,
             }
         }
     }
+    if (destinationHint && !staged && result &&
+        etr::WindowPresentationStore::IsExplorerFrame(result)) {
+        const auto flags = GetWindowLongPtrW(result, GWL_EXSTYLE);
+        if ((flags & taskbarMask) != originalTaskbarBits) {
+            SetWindowLongPtrW(result, GWL_EXSTYLE, (flags & ~taskbarMask) | originalTaskbarBits);
+            SetWindowPos(result, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED |
+                         SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+        }
+    }
     // Failure uses the same disabled-scope replay as success. Keep each
     // construction token through replay so a recycled HWND is never targeted.
     constructing.ReplayRemaining(g_nextVisibilityChange, result);
+    if (implicitShow && !staged && result && !IsWindowVisible(result) &&
+        etr::WindowPresentationStore::IsExplorerFrame(result))
+        g_nextVisibilityChange(result, SW_SHOWNOACTIVATE);
     SetLastError(nativeError);
     return result;
 }
