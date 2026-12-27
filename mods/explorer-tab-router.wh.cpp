@@ -1694,19 +1694,138 @@ static HRESULT FolderExecute_Hook(void* self) {
     return hr;
 }
 
+namespace etr {
+struct PendingTabOverride {
+    uint64_t id = 0;
+    HWND frame = nullptr;
+    DWORD threadId = 0;
+    OwnedPidl pidl;
+    ULONGLONG expiresAt = 0;
+    bool consumed = false;
+    HRESULT result = E_PENDING;
+};
+
+struct TabOverrideOutcome {
+    bool consumed = false;
+    HRESULT result = E_PENDING;
+};
+
+inline bool IsDefaultNewTabPidl(PCIDLIST_ABSOLUTE pidl) {
+    if (!pidl)
+        return true;
+    PWSTR raw = nullptr;
+    if (FAILED(SHGetNameFromIDList(pidl, SIGDN_DESKTOPABSOLUTEPARSING, &raw)) ||
+        !raw)
+        return false;
+    const bool home = IsHome(raw);
+    CoTaskMemFree(raw);
+    return home;
+}
+}  // namespace etr
+
+static std::mutex g_tabOverrideMutex;
+static std::vector<etr::PendingTabOverride> g_pendingTabOverrides;
+static uint64_t g_nextTabOverrideId = 1;
+
+static uint64_t RegisterPendingTabOverride(HWND frame,
+                                           DWORD threadId,
+                                           PCIDLIST_ABSOLUTE pidl) {
+    if (!frame || !threadId || !pidl)
+        return 0;
+    etr::OwnedPidl copy(ILCloneFull(pidl));
+    if (!copy)
+        return 0;
+    std::lock_guard<std::mutex> lock(g_tabOverrideMutex);
+    const ULONGLONG now = GetTickCount64();
+    std::erase_if(g_pendingTabOverrides, [&](const auto& entry) {
+        return !entry.consumed && now > entry.expiresAt;
+    });
+    if (g_pendingTabOverrides.size() >= 16)
+        return 0;
+    const uint64_t id = g_nextTabOverrideId++;
+    if (g_nextTabOverrideId == 0)
+        g_nextTabOverrideId = 1;
+    g_pendingTabOverrides.push_back(
+        {id, frame, threadId, std::move(copy), now + 2500, false, E_PENDING});
+    return id;
+}
+
+static etr::TabOverrideOutcome TakePendingTabOverride(uint64_t id) {
+    if (!id)
+        return {};
+    std::lock_guard<std::mutex> lock(g_tabOverrideMutex);
+    for (auto it = g_pendingTabOverrides.begin();
+         it != g_pendingTabOverrides.end(); ++it) {
+        if (it->id == id) {
+            const etr::TabOverrideOutcome out{it->consumed, it->result};
+            g_pendingTabOverrides.erase(it);
+            return out;
+        }
+    }
+    return {};
+}
+
+static void ErasePendingTabOverride(uint64_t id) {
+    if (!id)
+        return;
+    std::lock_guard<std::mutex> lock(g_tabOverrideMutex);
+    std::erase_if(g_pendingTabOverrides,
+                  [&](const auto& entry) { return entry.id == id; });
+}
+
 static HRESULT AddTabAtIndex_Hook(void* self,
                                   PCIDLIST_ABSOLUTE pidl,
                                   int entryPoint,
                                   int index,
                                   GUID* id) {
+    uint64_t overrideId = 0;
+    etr::OwnedPidl overridePidl;
+    if (etr::IsDefaultNewTabPidl(pidl)) {
+        const DWORD currentThread = GetCurrentThreadId();
+        const HWND active = GetActiveWindow();
+        const bool activeIsExplorer =
+            active && etr::HasWindowClass(active, L"CabinetWClass");
+        const ULONGLONG now = GetTickCount64();
+        std::lock_guard<std::mutex> lock(g_tabOverrideMutex);
+        for (auto& entry : g_pendingTabOverrides) {
+            if (entry.consumed || now > entry.expiresAt ||
+                entry.threadId != currentThread || !IsWindow(entry.frame))
+                continue;
+            // Avoid stealing a concurrent Ctrl+T in a sibling Explorer window
+            // sharing the same UI thread.
+            if (activeIsExplorer && active != entry.frame)
+                continue;
+            overridePidl.reset(ILCloneFull(entry.pidl.get()));
+            if (overridePidl) {
+                entry.consumed = true;
+                overrideId = entry.id;
+            }
+            break;
+        }
+    }
+    const PCIDLIST_ABSOLUTE effectivePidl =
+        overridePidl ? overridePidl.get() : pidl;
     const bool foreground = ConsumeFolderIntent(etr::IntentPropertyKind::Tab,
-                                                pidl, GetTickCount64());
-    Wh_Log(L"AddTabAtIndex self=%p entryPoint=%d index=%d foreground=%d", self,
-           entryPoint, index, foreground);
+                                                effectivePidl,
+                                                GetTickCount64());
+    Wh_Log(L"AddTabAtIndex self=%p entryPoint=%d index=%d foreground=%d override=%llu",
+           self, entryPoint, index, foreground,
+           static_cast<unsigned long long>(overrideId));
     // Scope also clears an outer foreground call during unrelated/reentrant
     // AddTabAtIndex operations. Never infer intent from the entry-point enum.
     etr::ScopedValue creating(g_foregroundNewTabCall, foreground);
-    return AddTabAtIndex_Original(self, pidl, entryPoint, index, id);
+    const HRESULT hr =
+        AddTabAtIndex_Original(self, effectivePidl, entryPoint, index, id);
+    if (overrideId) {
+        std::lock_guard<std::mutex> lock(g_tabOverrideMutex);
+        for (auto& entry : g_pendingTabOverrides) {
+            if (entry.id == overrideId) {
+                entry.result = hr;
+                break;
+            }
+        }
+    }
+    return hr;
 }
 static constexpr UINT kNewTabCommand = 0xA21B;
 
@@ -3206,8 +3325,18 @@ static void ExecuteMergeRequest(MergeRequest* parameter) {
         HWND active =
             FindWindowExW(primary, nullptr, L"ShellTabWindowClass", nullptr);
         if (!active || !resumed.Matches(source, folder.get(), catalog) ||
-            !activeRequest() || !etr::CanHostFrame(primary, source) ||
-            !PostMessageW(active, WM_COMMAND, kNewTabCommand, 0))
+            !activeRequest() || !etr::CanHostFrame(primary, source))
+            return;
+        const DWORD targetThread = GetWindowThreadProcessId(primary, nullptr);
+        const uint64_t overrideId = AddTabAtIndex_Original
+                                        ? RegisterPendingTabOverride(
+                                              primary, targetThread, folder.get())
+                                        : 0;
+        struct TabOverrideGuard {
+            uint64_t id;
+            ~TabOverrideGuard() { ErasePendingTabOverride(id); }
+        } overrideGuard{overrideId};
+        if (!PostMessageW(active, WM_COMMAND, kNewTabCommand, 0))
             return;
         HWND created = nullptr;
         ComPtr<IWebBrowser2> browser;
@@ -3238,10 +3367,26 @@ static void ExecuteMergeRequest(MergeRequest* parameter) {
         if (!browser || !shell || GetAncestor(created, GA_ROOT) != primary ||
             !etr::CanHostFrame(primary, source))
             return;
+        const etr::TabOverrideOutcome overrideOutcome =
+            TakePendingTabOverride(overrideId);
+        overrideGuard.id = 0;
         etr::NavigationSubscription events;
         // Some Explorer builds expose no events. Missing events remain safe:
         // at most seven scheduled direct-view checks, without reenumeration.
         (void)events.Open(browser.Get());
+        if (overrideOutcome.consumed && SUCCEEDED(overrideOutcome.result)) {
+            auto directView = WaitForNavigation(
+                shell.Get(), folder.get(), events,
+                std::min(deadline, GetTickCount64() + 1500));
+            if (directView) {
+                events.Close();
+                if (!g_presentations.Owns(source, token))
+                    return;
+                finish(created, shell.Get());
+                return;
+            }
+            Wh_Log(L"Direct AddTabAtIndex target not confirmed; falling back to navigation");
+        }
         if (!activeRequest() || !resumed.Matches(source, folder.get(), catalog) ||
             FAILED(NavigateToPidl(shell.Get(), browser.Get(), folder.get()))) {
             Wh_Log(L"Navigation cancelled or rejected");
