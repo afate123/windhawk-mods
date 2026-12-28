@@ -1808,7 +1808,9 @@ class WindowPresentationStore final {
             ::SetLastError(LastErrorOr(ERROR_INVALID_WINDOW_HANDLE));
             return std::nullopt;
         }
-        const LONG_PTR stagedStyle = entry->exStyle | WS_EX_LAYERED;
+        // Both fresh and resumed frames must be excluded from the taskbar.
+        const LONG_PTR stagedStyle = (entry->exStyle & ~LONG_PTR(WS_EX_APPWINDOW)) |
+                                     WS_EX_LAYERED | WS_EX_TOOLWINDOW;
         if (initial) {
             entry->exStyle = (entry->exStyle & ~static_cast<LONG_PTR>(InitialFrame::creationMask)) |
                              initial->originalBits;
@@ -1964,6 +1966,10 @@ class WindowPresentationStore final {
             return false;
         try {
             entry->deferredShows.push_back(command);
+            // Capture intent now, before the worker wakes and Shift is released.
+            if (command != SW_HIDE && (g_explicitWindowCall ||
+                (g_settings.shiftOpensNewWindow && (GetAsyncKeyState(VK_SHIFT) & 0x8000))))
+                entry->separate = true;
             return true;
         } catch (...) {
             // A request we cannot retain must reach the native API.
@@ -2095,6 +2101,25 @@ class WindowPresentationStore final {
         }
     }
 
+    // A preloaded frame can acquire WS_VISIBLE before ShowWindow is called.
+    // Keep our presentation lease, but do not keep a thread hook while idle.
+    bool Park(HWND window, ULONG_PTR token) {
+        auto entry = Find(window, token);
+        if (!entry || !HasToken(*entry) || IsWindowVisible(window)) return false;
+        {
+            std::lock_guard lock(mutex_);
+            if (entry->state != State::Staged || stopping_ ||
+                entry->activation.foreground || entry->initialShow != SW_HIDE ||
+                !entry->deferredShows.empty()) return false;
+        }
+        ReleaseActivationHook(*entry);
+        return true;
+    }
+    bool BypassSpare(HWND window, ULONG_PTR token) const {
+        auto entry = Find(window, token);
+        std::lock_guard lock(mutex_);
+        return !entry || entry->separate;
+    }
     [[nodiscard]] bool IsStaged(HWND window) const {
         const auto entry = Find(window);
         if (!entry)
@@ -2122,6 +2147,7 @@ class WindowPresentationStore final {
         LONG_PTR exStyle{};
         int initialShow = SW_SHOWNOACTIVATE;
         ULONGLONG closeBy = 0;
+        bool separate = false;
         COLORREF colorKey{};
         BYTE alpha{255};
         DWORD layeredFlags{};
@@ -2416,6 +2442,42 @@ static bool CooperativeWait(DWORD ms) {
     } while (GetTickCount64() < until);
     return !g_stop;
 }
+// Only the router STA accesses this slot. No COM objects cross requests.
+static std::unique_ptr<MergeRequest> g_spare;
+static MergeRequest* PollSpare() {
+    if (!g_spare) return nullptr;
+    HWND frame = g_spare->stagingFrame;
+    const auto token = g_spare->lease;
+    if (!g_presentations.Owns(frame, token)) {
+        g_spare.reset();
+        (void)g_presentations.Reveal(frame, token);
+        return nullptr;
+    }
+    if (g_settings.mergeWindows && !IsWindowVisible(frame) &&
+        !g_presentations.RequestedDisplay(frame, token)) return nullptr;
+    auto info = std::move(g_spare);
+    HWND target = FastPrimary(frame);
+    if (!target || g_stop || !g_settings.mergeWindows ||
+        g_presentations.BypassSpare(frame, token) ||
+        (g_settings.shiftOpensNewWindow && (GetAsyncKeyState(VK_SHIFT) & 0x8000))) {
+        (void)g_presentations.Reveal(frame, token);
+        return nullptr;
+    }
+    // A transparent spare may have become foreground before ShowWindow.
+    // Only transfer focus we already own; never displace another app.
+    if (g_settings.focusWindow && GetForegroundWindow() == frame &&
+        etr::CanHostFrame(target, frame)) {
+        if (IsIconic(target)) ShowWindowAsync(target, SW_RESTORE);
+        if (GetForegroundWindow() == frame) SetForegroundWindow(target);
+    }
+    info->destinationHint = target;
+    info->resumed = true;
+    info->deadline = GetTickCount64() + 8000;
+    info->skipReuse = g_settings.ctrlBypassDeduplicate && (GetAsyncKeyState(VK_CONTROL) & 0x8000);
+    info->monitor = Options()->preferSameMonitor ?
+        MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONULL) : nullptr;
+    return info.release();
+}
 static DWORD WINAPI RouterWorker(void*) {
     HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     g_workerReady = SUCCEEDED(hr);
@@ -2424,12 +2486,14 @@ static DWORD WINAPI RouterWorker(void*) {
         return 1;
     CoEnableCallCancellation(nullptr);
     while (!g_stop) {
-        const DWORD closeWait = g_presentations.CheckClosures();
-        MergeRequest* next = nullptr;
+        DWORD closeWait = g_presentations.CheckClosures();
+        MergeRequest* next = PollSpare();
+        // ShowWindow wakes the worker. Only missed notifications need this watchdog.
+        if (g_spare) closeWait = (std::min)(closeWait, DWORD{500});
         bool focusPending = false;
         {
             std::lock_guard<std::mutex> lock(g_queueMutex);
-            if (!g_redirectQueue.empty()) {
+            if (!next && !g_redirectQueue.empty()) {
                 next = g_redirectQueue.front();
                 g_redirectQueue.pop_front();
             }
@@ -2497,6 +2561,7 @@ static void StopRouter() {
         CoCancelCall(g_workerId, 0);
         WaitForSingleObject(g_worker, INFINITE);
     }
+    g_spare.reset(); // worker joined; RestoreAll also owns the spare lease
     g_presentations.RestoreAll();
     EnumWindows([](HWND window, LPARAM) -> BOOL {
         DWORD pid = 0;
@@ -3032,8 +3097,9 @@ static void ExecuteMergeRequest(MergeRequest* parameter) {
     struct RecoverPresentation {
         HWND source;
         ULONG_PTR token;
+        bool parked = false;
         ~RecoverPresentation() {
-            if (g_presentations.Owns(source, token))
+            if (!parked && g_presentations.Owns(source, token))
                 (void)g_presentations.Reveal(source, token);
         }
     } recovery{source, token};
@@ -3066,6 +3132,13 @@ static void ExecuteMergeRequest(MergeRequest* parameter) {
                 if (!g_presentations.Owns(source, token)) return;
                 if (hidden && ConsumeExplicitWindow(hidden->identity.get())) return;
                 if (g_presentations.RequestedDisplay(source, token)) continue;
+                if (!g_spare && !info->resumed && !g_stop &&
+                    g_presentations.Park(source, token)) {
+                    recovery.parked = true;
+                    g_spare = std::move(info);
+                    return;
+                }
+                // Other spares use the original first-show fallback.
                 // Restore a preloaded frame promptly, but remember its first
                 // real show. A command racing the timeout stays in this route.
                 if (!IsWindowVisible(source) && g_presentations.Owns(source, token) &&
@@ -3609,8 +3682,10 @@ static BOOL WINAPI RouteWindowVisibility(HWND window, int request) {
         etr::WindowPresentationStore::IsExplorerFrame(window) &&
         (g_presentations.DeferShow(window, request) ||
          etr::ConstructionVisibilityScope::DeferShow(window, request) ||
-         ResumeFirstShow(window, request)))
+         ResumeFirstShow(window, request))) {
+        if (request != SW_HIDE && g_wakeEvent && !g_stop) SetEvent(g_wakeEvent);
         return TRUE;
+    }
     return g_nextVisibilityChange(window, request);
 }
 
@@ -3808,4 +3883,5 @@ void Wh_ModUninit() {
 
 void Wh_ModSettingsChanged() {
     LoadSettings();
+    if (g_wakeEvent && !g_stop) SetEvent(g_wakeEvent);
 }
